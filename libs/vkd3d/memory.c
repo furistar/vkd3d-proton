@@ -1379,6 +1379,11 @@ static bool vkd3d_is_imported_allocation(const struct vkd3d_allocate_memory_info
     {
         if (next->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR)
             return true;
+        if (next->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR)
+        {
+            INFO("VKD3D_XEFG_IMPORTED_FD_MEMORY\n");
+            return true;
+        }
 
         next = next->pNext;
     }
@@ -1401,6 +1406,7 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
     VkBufferDeviceAddressAlignmentAllocateInfoVALVE alignment_info;
     VkMemoryPriorityAllocateInfoEXT priority_info;
     VkMemoryRequirements memory_requirements;
+    VkMemoryDedicatedAllocateInfo dedicated_info;
     VkMemoryAllocateFlagsInfo flags_info;
     VkMemoryPropertyFlags type_flags;
     VkBindBufferMemoryInfo bind_info;
@@ -1525,6 +1531,19 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
     flags_info.pNext = info->pNext;
     flags_info.flags = 0;
 
+    /* (XeFG buffer transport) OPAQUE_FD is exported from the WHOLE VkDeviceMemory. A shared buffer that is
+     * suballocated would sit at allocation->offset and the native importer (which binds at offset 0) would read
+     * another resource's bytes -- on RADV, a 32-pixel tiled image rather than our row-major copy-out. Dedicate the
+     * memory to the external-capable global buffer so the dma_buf is exactly the raw linear buffer storage. */
+    if ((info->flags & VKD3D_ALLOCATION_FLAG_FD_BUFFER) && allocation->resource.vk_buffer)
+    {
+        dedicated_info.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+        dedicated_info.pNext = NULL;
+        dedicated_info.image = VK_NULL_HANDLE;
+        dedicated_info.buffer = allocation->resource.vk_buffer;
+        vk_prepend_struct(&flags_info, &dedicated_info);
+    }
+
     if (device->device_info.zero_initialize_device_memory_features.zeroInitializeDeviceMemory &&
             !(info->heap_flags & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED))
     {
@@ -1617,6 +1636,10 @@ static HRESULT vkd3d_memory_allocation_init(struct vkd3d_memory_allocation *allo
         VK_CALL(vkDestroyBuffer(device->vk_device, allocation->resource.vk_buffer, NULL));
         return hr;
     }
+
+    if (allocation->flags & VKD3D_ALLOCATION_FLAG_FD_BUFFER)
+        INFO("VKD3D_XEFG_BUFFER_FD_DEDICATED: %"PRIu64" bytes bound at offset 0, exported as raw OPAQUE_FD.\n",
+             (uint64_t)memory_requirements.size);
 
     /* Map memory if the allocation was requested to be host-visible,
      * but do not map if the allocation was meant to be device-local
@@ -2374,8 +2397,22 @@ HRESULT vkd3d_allocate_heap_memory(struct d3d12_device *device, struct vkd3d_mem
             heap_info.heap_desc.Flags |= D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
         }
     }
+    /* (XeFG buffer transport) shared buffers must export their VkDeviceMemory as OPAQUE_FD. The fd covers the
+     * WHOLE allocation, so the allocation has to be dedicated to the buffer: never suballocate it, and never let
+     * another resource (in particular a tiled image) share its memory. */
+    VkExportMemoryAllocateInfo fd_export_info;
+    if ((info->heap_desc.Flags & D3D12_HEAP_FLAG_SHARED) && vkd3d_fd_sharing_enabled() &&
+            device->vk_info.KHR_external_memory_fd)
+    {
+        fd_export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        fd_export_info.pNext = NULL;
+        fd_export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        alloc_info.pNext = &fd_export_info;
+        alloc_info.flags |= VKD3D_ALLOCATION_FLAG_FD_BUFFER | VKD3D_ALLOCATION_FLAG_DEDICATED;
+    }
 
     hr = vkd3d_allocate_memory(device, allocator, &alloc_info, allocation);
+    alloc_info.pNext = NULL;
 
     if (SUCCEEDED(hr) && VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && !allocation->chunk)
     {

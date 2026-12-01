@@ -138,6 +138,8 @@ struct vkd3d_vulkan_info
     bool KHR_fragment_shader_barycentric;
     bool KHR_external_memory_win32;
     bool KHR_external_semaphore_win32;
+    bool KHR_external_memory_fd;       /* VKD3D_FD_SHARING bridge */
+    bool KHR_external_semaphore_fd;    /* VKD3D_FD_SHARING bridge */
     bool KHR_present_wait2;
     bool KHR_present_id2;
     bool KHR_present_wait;
@@ -798,6 +800,10 @@ enum vkd3d_allocation_flag
     VKD3D_ALLOCATION_FLAG_INTERNAL_SCRATCH  = (1u << 6),
     VKD3D_ALLOCATION_FLAG_ALLOW_IMAGE_SUBALLOCATION  = (1u << 7),
     VKD3D_ALLOCATION_FLAG_REQUIRE_ALIGNED_GPU_ADDRESS = (1u << 8),
+    /* (XeFG buffer transport) a SHARED D3D12 buffer whose VkDeviceMemory is exported as OPAQUE_FD and imported by
+     * the native renderer as a raw linear VkBuffer. It must be a dedicated allocation: the importer binds at
+     * offset 0, so a suballocation offset (or an allocation shared with a tiled image) corrupts the frame. */
+    VKD3D_ALLOCATION_FLAG_FD_BUFFER                  = (1u << 9),
 };
 
 #define VKD3D_MEMORY_CHUNK_SIZE (VKD3D_VA_BLOCK_SIZE * 8)
@@ -1098,7 +1104,8 @@ enum vkd3d_resource_flag
     VKD3D_RESOURCE_ZERO_INITIALIZED       = (1u << 8),
     VKD3D_RESOURCE_RETAINED_GPU_REFERENCE = (1u << 9),
     VKD3D_RESOURCE_COPY_QUEUE_COMPATIBLE  = (1u << 10),
-    VKD3D_RESOURCE_INPUT_ATTACHMENT       = (1u << 11)
+    VKD3D_RESOURCE_INPUT_ATTACHMENT       = (1u << 11),
+    VKD3D_RESOURCE_FD_IMPORT              = (1u << 12)
 };
 
 #define VKD3D_INVALID_TILE_INDEX (~0u)
@@ -7240,6 +7247,32 @@ struct DxvkSharedTextureMetadata {
 bool vkd3d_set_shared_metadata(HANDLE handle, void *buf, uint32_t buf_size);
 bool vkd3d_get_shared_metadata(HANDLE handle, void *buf, uint32_t buf_size, uint32_t *metadata_size);
 HANDLE vkd3d_open_kmt_handle(HANDLE kmt_handle);
+
+/* VKD3D_FD_SHARING: minimal POSIX-fd bridge.  A Win32 HANDLE whose high bits
+ * carry VKD3D_FD_HANDLE_TAG is interpreted as an encoded Linux fd number.
+ * Real deployments must hand the fd off with SCM_RIGHTS (or pidfd_getfd);
+ * this tagging only carries the number through the ID3D12Device API. */
+#define VKD3D_FD_HANDLE_TAG  ((ULONG_PTR)0xf0000000)
+#define VKD3D_FD_HANDLE_MASK ((ULONG_PTR)0x0fffffff)
+bool vkd3d_fd_sharing_enabled(void);
+HANDLE vkd3d_fd_make_handle(int fd);
+int vkd3d_fd_from_handle(HANDLE handle);
+int64_t vkd3d_fd_now_ns(void);
+
+/* VKD3D_FD_SHARING: in-memory metadata record.  The XeFG bridge writes one
+ * record into the reserved area of its SHM header (env XEMFG_FD_META_SHM,
+ * optional XEMFG_FD_META_OFFSET); st_dev/st_ino identify the dma_buf and are
+ * written by the exporter, which owns a real host fd.  A zero identity makes
+ * vkd3d try CRT fstat() (works for native callers, not for raw Wine fds). */
+struct vkd3d_fd_meta_record
+{
+    uint64_t generation;
+    uint64_t st_dev;
+    uint64_t st_ino;
+    struct DxvkSharedTextureMetadata metadata;
+};
+bool vkd3d_fd_get_metadata(const char *name, int fd, struct vkd3d_fd_meta_record *record);
+bool vkd3d_fd_resource_cache_enabled(void);
 
 #define VKD3D_VENDOR_ID_NVIDIA 0x10DE
 #define VKD3D_VENDOR_ID_AMD 0x1002

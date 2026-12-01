@@ -194,6 +194,17 @@ HRESULT vkd3d_create_buffer(struct d3d12_device *device,
         external_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
         vk_prepend_struct(&buffer_info, &external_info);
     }
+    else if ((heap_flags & D3D12_HEAP_FLAG_SHARED) && vkd3d_fd_sharing_enabled() &&
+             device->vk_info.KHR_external_memory_fd)
+    {
+        /* (XeFG buffer transport) shared row-major output buffers are exported as OPAQUE_FD and imported by the
+         * native renderer as VkBuffers. The renderer uploads them into private LINEAR images, so no tiled texture
+         * ever crosses the Vulkan/D3D12 boundary. */
+        external_info.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+        external_info.pNext = NULL;
+        external_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        vk_prepend_struct(&buffer_info, &external_info);
+    }
 
     if (sparse_resource)
     {
@@ -761,7 +772,13 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
     if (resource && (resource->heap_flags & D3D12_HEAP_FLAG_SHARED))
     {
         external_info->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
-        external_info->handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        /* The fd bridge exports and imports OPAQUE_FD. Advertising OPAQUE_WIN32 here makes RADV choose an
+         * incompatible external-image layout even when format, usage and tiling otherwise match. */
+        external_info->handleTypes = vkd3d_fd_sharing_enabled()
+                ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+        if (vkd3d_fd_sharing_enabled())
+            INFO("VKD3D_XEFG_IMAGE_FD_LAYOUT\n");
         vk_prepend_struct(image_info, external_info);
     }
 
@@ -777,6 +794,10 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
      * is the pragmatic way to work around this, but there's only so much we can do when faced with bugged apps. */
     if (!(desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)))
         disable_compression = true;
+    /* An OPAQUE_FD import adopts an image layout already chosen by the native exporter. Applying vkd3d's
+     * compression/mutable-format workaround here would choose a different RADV swizzle for the same memory. */
+    if (resource && (resource->flags & VKD3D_RESOURCE_FD_IMPORT))
+        disable_compression = false;
 
     /* Can be a performance tweak, or app workaround.
      * On AMD native drivers, UAV + RTV usage tends to disable compression, but RADV tends to enable it.
@@ -794,7 +815,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
             !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
         disable_compression = true;
 
-    if (!(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+    if (!(resource && (resource->flags & VKD3D_RESOURCE_FD_IMPORT)) &&
+            !(desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
     {
         if (disable_compression ||
                 (VKD3D_CONFIG_FLAG_IS_SET(DISABLE_SIMULTANEOUS_UAV_COMPRESSION) &&
@@ -852,7 +874,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
         }
     }
 
-    if (disable_compression && d3d12_device_should_use_image_compression_control(device))
+    if (!(resource && (resource->flags & VKD3D_RESOURCE_FD_IMPORT)) &&
+            disable_compression && d3d12_device_should_use_image_compression_control(device))
     {
         image_compression_control->sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
         image_compression_control->pNext = NULL;
@@ -867,7 +890,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
             && desc->SampleDesc.Count == 1)
         image_info->flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
-    if (device->device_info.maintenance_11_features.maintenance11 && (
+    if (!(resource && (resource->flags & VKD3D_RESOURCE_FD_IMPORT)) &&
+            device->device_info.maintenance_11_features.maintenance11 && (
             desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
             desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D))
     {
@@ -1004,6 +1028,8 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
 
     use_concurrent = !!(device->unique_queue_mask & (device->unique_queue_mask - 1)) ||
             (heap_properties && is_cpu_accessible_heap(heap_properties));
+    if (resource && (resource->flags & VKD3D_RESOURCE_FD_IMPORT))
+        use_concurrent = false;
 
     /* Simultaneous access implies CONCURRENT since it can concurrently have one writer and many readers.
      * maint9 guarantee is technically automatic EXCLUSIVE. */
@@ -4391,6 +4417,9 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
             &object)))
         return hr;
 
+    if (shared_handle && vkd3d_fd_sharing_enabled() && vkd3d_fd_from_handle(shared_handle) >= 0)
+        object->flags |= VKD3D_RESOURCE_FD_IMPORT;
+
     if (d3d12_resource_is_texture(object))
     {
         VkMemoryDedicatedRequirements dedicated_requirements;
@@ -4402,13 +4431,17 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
         VkMemoryRequirements2 memory_requirements;
         VkBindImageMemoryInfo bind_info;
         VkResult vr;
+        int64_t r0, r1, r2, r3, r4; /* VKD3D_FD_SHARING timing */
 
 #ifdef _WIN32
         VkImportMemoryWin32HandleInfoKHR import_info;
 #endif
+        VkImportMemoryFdInfoKHR import_fd_info; /* VKD3D_FD_SHARING */
 
+        r0 = vkd3d_fd_now_ns();
         if (FAILED(hr = d3d12_resource_create_vk_resource(object, num_castable_formats, castable_formats, device)))
             goto fail;
+        r1 = vkd3d_fd_now_ns();
 
         image_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
         image_info.pNext = NULL;
@@ -4467,20 +4500,35 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
 
             if (shared_handle && shared_handle != INVALID_HANDLE_VALUE)
             {
-                import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
-                import_info.pNext = allocate_info.pNext;
-                import_info.handleType = ((UINT_PTR)shared_handle & 0xc0000000)
-                        ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT
-                        : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-                import_info.handle = shared_handle;
-                import_info.name = NULL;
-                allocate_info.pNext = &import_info;
+                if (vkd3d_fd_sharing_enabled() && vkd3d_fd_from_handle(shared_handle) >= 0
+                        && device->vk_info.KHR_external_memory_fd)
+                {
+                    import_fd_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+                    import_fd_info.pNext = allocate_info.pNext;
+                    import_fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+                    import_fd_info.fd = vkd3d_fd_from_handle(shared_handle);
+                    allocate_info.pNext = &import_fd_info;
+                    INFO("Importing shared texture from OPAQUE_FD fd %d.\n", import_fd_info.fd);
+                }
+                else
+                {
+                    import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+                    import_info.pNext = allocate_info.pNext;
+                    import_info.handleType = ((UINT_PTR)shared_handle & 0xc0000000)
+                            ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT
+                            : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+                    import_info.handle = shared_handle;
+                    import_info.name = NULL;
+                    allocate_info.pNext = &import_info;
+                }
             }
             else
             {
                 export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
                 export_info.pNext = allocate_info.pNext;
-                export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+                export_info.handleTypes = vkd3d_fd_sharing_enabled()
+                        ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                        : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
                 allocate_info.pNext = &export_info;
             }
 #else
@@ -4520,8 +4568,13 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
                     device->device_info.properties2.properties.limits.bufferImageGranularity);
         }
 
+        r2 = vkd3d_fd_now_ns();
         if (FAILED(hr = vkd3d_allocate_memory(device, &device->memory_allocator, &allocate_info, allocation)))
             goto fail;
+        r3 = vkd3d_fd_now_ns();
+        INFO("VKD3D_FD_TIMING resource vk_image_us=%lld prep_us=%lld alloc_us=%lld\n",
+                (long long)((r1 - r0) / 1000), (long long)((r2 - r1) / 1000),
+                (long long)((r3 - r2) / 1000));
 
         if ((heap_flags & D3D12_HEAP_FLAG_SHARED) && export_info.handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
             d3d12_resource_open_export_kmt(object, device, allocation);
@@ -4538,6 +4591,9 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
             hr = hresult_from_vk_result(vr);
             goto fail;
         }
+        r4 = vkd3d_fd_now_ns();
+        INFO("VKD3D_FD_TIMING resource bind_us=%lld post_bind_us=%lld\n",
+                (long long)((r4 - r3) / 1000), (long long)((vkd3d_fd_now_ns() - r4) / 1000));
 
         if (vkd3d_resource_can_be_vrs(device, heap_properties, desc))
         {
