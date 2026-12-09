@@ -4406,6 +4406,7 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
 #ifdef _WIN32
         VkImportMemoryWin32HandleInfoKHR import_info;
 #endif
+        VkImportMemoryFdInfoKHR import_fd_info; /* VKD3D_FD_SHARING */
 
         if (FAILED(hr = d3d12_resource_create_vk_resource(object, num_castable_formats, castable_formats, device)))
             goto fail;
@@ -4467,20 +4468,35 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
 
             if (shared_handle && shared_handle != INVALID_HANDLE_VALUE)
             {
-                import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
-                import_info.pNext = allocate_info.pNext;
-                import_info.handleType = ((UINT_PTR)shared_handle & 0xc0000000)
-                        ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT
-                        : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-                import_info.handle = shared_handle;
-                import_info.name = NULL;
-                allocate_info.pNext = &import_info;
+                if (vkd3d_fd_sharing_enabled() && vkd3d_fd_from_handle(shared_handle) >= 0
+                        && device->vk_info.KHR_external_memory_fd)
+                {
+                    import_fd_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+                    import_fd_info.pNext = allocate_info.pNext;
+                    import_fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+                    import_fd_info.fd = vkd3d_fd_from_handle(shared_handle);
+                    allocate_info.pNext = &import_fd_info;
+                    INFO("Importing shared texture from OPAQUE_FD fd %d.\n", import_fd_info.fd);
+                }
+                else
+                {
+                    import_info.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR;
+                    import_info.pNext = allocate_info.pNext;
+                    import_info.handleType = ((UINT_PTR)shared_handle & 0xc0000000)
+                            ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT
+                            : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+                    import_info.handle = shared_handle;
+                    import_info.name = NULL;
+                    allocate_info.pNext = &import_info;
+                }
             }
             else
             {
                 export_info.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
                 export_info.pNext = allocate_info.pNext;
-                export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+                export_info.handleTypes = vkd3d_fd_sharing_enabled()
+                        ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+                        : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
                 allocate_info.pNext = &export_info;
             }
 #else

@@ -138,6 +138,8 @@ struct vkd3d_vulkan_info
     bool KHR_fragment_shader_barycentric;
     bool KHR_external_memory_win32;
     bool KHR_external_semaphore_win32;
+    bool KHR_external_memory_fd;       /* VKD3D_FD_SHARING bridge */
+    bool KHR_external_semaphore_fd;    /* VKD3D_FD_SHARING bridge */
     bool KHR_present_wait2;
     bool KHR_present_id2;
     bool KHR_present_wait;
@@ -7240,6 +7242,16 @@ struct DxvkSharedTextureMetadata {
 bool vkd3d_set_shared_metadata(HANDLE handle, void *buf, uint32_t buf_size);
 bool vkd3d_get_shared_metadata(HANDLE handle, void *buf, uint32_t buf_size, uint32_t *metadata_size);
 HANDLE vkd3d_open_kmt_handle(HANDLE kmt_handle);
+
+/* VKD3D_FD_SHARING: minimal POSIX-fd bridge.  A Win32 HANDLE whose high bits
+ * carry VKD3D_FD_HANDLE_TAG is interpreted as an encoded Linux fd number.
+ * Real deployments must hand the fd off with SCM_RIGHTS (or pidfd_getfd);
+ * this tagging only carries the number through the ID3D12Device API. */
+#define VKD3D_FD_HANDLE_TAG  ((ULONG_PTR)0xf0000000)
+#define VKD3D_FD_HANDLE_MASK ((ULONG_PTR)0x0fffffff)
+bool vkd3d_fd_sharing_enabled(void);
+HANDLE vkd3d_fd_make_handle(int fd);
+int vkd3d_fd_from_handle(HANDLE handle);
 
 #define VKD3D_VENDOR_ID_NVIDIA 0x10DE
 #define VKD3D_VENDOR_ID_AMD 0x1002

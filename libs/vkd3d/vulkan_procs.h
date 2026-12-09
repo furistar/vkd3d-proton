@@ -266,6 +266,21 @@ VK_DEVICE_EXT_PFN(vkGetSemaphoreWin32HandleKHR)
 VK_DEVICE_EXT_PFN(vkImportSemaphoreWin32HandleKHR)
 #endif
 
+/* VKD3D_FD_SHARING: POSIX fd external memory / semaphore bridge. */
+#ifdef VK_KHR_external_memory_fd
+/* VK_KHR_external_memory_fd */
+VK_DEVICE_EXT_PFN(vkGetMemoryFdKHR)
+VK_DEVICE_EXT_PFN(vkGetMemoryFdPropertiesKHR)
+/* Memory fd import is VkImportMemoryFdInfoKHR in the allocation pNext chain;
+ * there is no vkImportMemoryFdKHR command. */
+#endif
+
+#ifdef VK_KHR_external_semaphore_fd
+/* VK_KHR_external_semaphore_fd */
+VK_DEVICE_EXT_PFN(vkGetSemaphoreFdKHR)
+VK_DEVICE_EXT_PFN(vkImportSemaphoreFdKHR)
+#endif
+
 /* VK_EXT_conditional_rendering */
 VK_DEVICE_EXT_PFN(vkCmdBeginConditionalRenderingEXT)
 VK_DEVICE_EXT_PFN(vkCmdEndConditionalRenderingEXT)

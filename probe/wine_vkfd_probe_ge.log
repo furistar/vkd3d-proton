@@ -1,0 +1,28 @@
+ntsync: up and running.
+Loaded vulkan-1.dll at 00006FFFFFFE0000
+eiep=00006FFFFF015590
+[2026-11-26 17:59:42.704] [MANGOHUD] [info] [blacklist.cpp:86] process 'explorer.exe' is blacklisted in MangoHud
+instance ext count = 15 (vr=0)
+instance ext enumerated = 15 (vr=0)
+EXT PRESENT: VK_KHR_surface (rev 25)
+EXT PRESENT: VK_KHR_win32_surface (rev 6)
+EXT MISSING: VK_KHR_external_memory_fd
+[2026-11-26 17:59:42.895] [MANGOHUD] [info] [cpu.cpp:636] hwmon: using input: /sys/class/hwmon/hwmon5/temp1_input
+vkCreateInstance vr=0 inst=0000000000824660
+edep=00006FFFFF014ED0
+vkEnumeratePhysicalDevices vr=0 n=1
+device ext count = 243 (vr=0)
+device ext enumerated = 243 (vr=0)
+EXT PRESENT: VK_KHR_external_memory_fd (rev 1)
+EXT MISSING: VK_KHR_external_semaphore_fd
+EXT PRESENT: VK_KHR_external_memory_win32 (rev 1)
+EXT PRESENT: VK_KHR_external_semaphore_win32 (rev 1)
+EXT PRESENT: VK_KHR_timeline_semaphore (rev 2)
+vkCreateDevice(with fd exts) vr=-7 dev=0000000000000000
+vkCreateDevice(memory-fd only) vr=0 dev=000000000003E560
+PROC vkGetMemoryFdKHR                 = 00006FFFFF018F10
+PROC vkGetSemaphoreFdKHR              = 0000000000000000
+PROC vkImportMemoryFdKHR              = 0000000000000000
+PROC vkImportSemaphoreFdKHR           = 0000000000000000
+PROC vkGetMemoryWin32HandleKHR        = 0000000000000000
+PROBE DONE
