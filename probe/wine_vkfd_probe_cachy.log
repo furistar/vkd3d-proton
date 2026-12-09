@@ -1,0 +1,21 @@
+Loaded vulkan-1.dll at 00006FFFFF3B0000
+eiep=00006FFFFF365AF0
+instance ext count = 15 (vr=0)
+instance ext enumerated = 15 (vr=0)
+EXT PRESENT: VK_KHR_surface (rev 25)
+EXT PRESENT: VK_KHR_win32_surface (rev 6)
+EXT MISSING: VK_KHR_external_memory_fd
+[2026-11-26 18:14:18.965] [MANGOHUD] [info] [cpu.cpp:636] hwmon: using input: /sys/class/hwmon/hwmon5/temp1_input
+vkCreateInstance vr=0 inst=00000000014816C0
+edep=00006FFFFF3653B0
+vkEnumeratePhysicalDevices vr=0 n=1
+device ext count = 240 (vr=0)
+device ext enumerated = 240 (vr=0)
+EXT MISSING: VK_KHR_external_memory_fd
+EXT MISSING: VK_KHR_external_semaphore_fd
+EXT PRESENT: VK_KHR_external_memory_win32 (rev 1)
+EXT PRESENT: VK_KHR_external_semaphore_win32 (rev 1)
+EXT PRESENT: VK_KHR_timeline_semaphore (rev 2)
+vkCreateDevice(with fd exts) vr=-7 dev=0000000000000000
+vkCreateDevice(memory-fd only) vr=-7 dev=0000000000000000
+PROBE DONE

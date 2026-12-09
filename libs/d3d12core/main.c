@@ -589,6 +589,9 @@ static HRESULT vkd3d_create_instance_global(struct vkd3d_instance **out_instance
         "VK_KHR_xcb_surface",
         "VK_KHR_xlib_surface",
         "VK_KHR_wayland_surface",
+#else
+        /* Wine-hosted vkd3d: adopt the renderer's Xwayland window via Xlib surface. */
+        "VK_KHR_xlib_surface",
 #endif
     };
 

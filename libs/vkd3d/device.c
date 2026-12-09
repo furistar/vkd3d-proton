@@ -29,6 +29,10 @@
 #include "vkd3d_renderdoc.h"
 #endif
 
+/* VKD3D_FD_SHARING: minimal sidecar metadata channel. */
+#include <stdio.h>
+#include <stdlib.h>
+
 static uint32_t vkd3d_get_vk_version(void)
 {
     int major, minor, patch;
@@ -102,6 +106,10 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
     VK_EXTENSION(KHR_EXTERNAL_MEMORY_WIN32, KHR_external_memory_win32),
     VK_EXTENSION(KHR_EXTERNAL_SEMAPHORE_WIN32, KHR_external_semaphore_win32),
 #endif
+    /* VKD3D_FD_SHARING: opt in only when the Wine ICD actually advertises
+     * these (GE-Proton winevulkan advertises memory_fd, not semaphore_fd). */
+    VK_EXTENSION(KHR_EXTERNAL_MEMORY_FD, KHR_external_memory_fd),
+    VK_EXTENSION(KHR_EXTERNAL_SEMAPHORE_FD, KHR_external_semaphore_fd),
     VK_EXTENSION(KHR_INDEX_TYPE_UINT8, KHR_index_type_uint8),
     VK_EXTENSION(KHR_SHADER_FLOAT_CONTROLS_2, KHR_shader_float_controls2),
     VK_EXTENSION_COND(KHR_DYNAMIC_RENDERING_LOCAL_READ, KHR_dynamic_rendering_local_read, VKD3D_CONFIG_FLAG_STATIC(REQUIRE_INPUT_ATTACHMENTS)),
@@ -6713,6 +6721,101 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateReservedResource(d3d12_devic
             optimized_clear_value, NULL, iid, resource);
 }
 
+/* VKD3D_FD_SHARING bridge helpers.  See the declarations in vkd3d_private.h. */
+bool vkd3d_fd_sharing_enabled(void)
+{
+    const char *value = getenv("VKD3D_FD_SHARING");
+    return value && strcmp(value, "0") != 0;
+}
+
+HANDLE vkd3d_fd_make_handle(int fd)
+{
+    return (HANDLE)(VKD3D_FD_HANDLE_TAG | (ULONG_PTR)(uint32_t)fd);
+}
+
+int vkd3d_fd_from_handle(HANDLE handle)
+{
+    if (((ULONG_PTR)handle & VKD3D_FD_HANDLE_TAG) != VKD3D_FD_HANDLE_TAG)
+        return -1;
+    return (int)((ULONG_PTR)handle & VKD3D_FD_HANDLE_MASK);
+}
+
+/* Sidecar metadata: /tmp/vkd3d-fd/<name>.meta, written by the exporter and
+ * read by the native consumer.  Name is the WCHAR name passed to
+ * CreateSharedHandle; the bridge's SHM header can carry the same fields. */
+static void vkd3d_fd_sidecar_path(const WCHAR *name, char *buffer, size_t size)
+{
+    size_t i = 0;
+
+    snprintf(buffer, size, "/tmp/vkd3d-fd/");
+    if (name)
+    {
+        char *path = strchr(buffer, '\0');
+        size_t remaining = size - (path - buffer);
+
+        while (*name && i + 1 < remaining)
+        {
+            *path++ = (char)(*name & 0x7f);
+            name++;
+            i++;
+        }
+        *path = '\0';
+        strcat(buffer, ".meta");
+    }
+    else
+        strcat(buffer, "default.meta");
+}
+
+static bool vkd3d_fd_write_sidecar(const WCHAR *name, const void *metadata, uint32_t size)
+{
+    char path[MAX_PATH];
+    FILE *file;
+
+    vkd3d_fd_sidecar_path(name, path, sizeof(path));
+    file = fopen(path, "wb");
+    if (!file)
+    {
+        ERR("Failed to open fd metadata sidecar %s.\n", path);
+        return false;
+    }
+    if (fwrite(metadata, 1, size, file) != size)
+    {
+        ERR("Failed to write fd metadata sidecar %s.\n", path);
+        fclose(file);
+        return false;
+    }
+    fclose(file);
+    INFO("Wrote fd metadata sidecar %s (%u bytes).\n", path, size);
+    return true;
+}
+
+/* The consumer reads the exporter's sidecar; for phase 1 the import name is
+ * conveyed through VKD3D_FD_IMPORT_NAME (defaults to "import"). */
+static bool vkd3d_fd_read_sidecar(const char *name, void *metadata, uint32_t size)
+{
+    char path[MAX_PATH];
+    FILE *file;
+
+    if (!name)
+        name = "import";
+    snprintf(path, sizeof(path), "/tmp/vkd3d-fd/%s.meta", name);
+    file = fopen(path, "rb");
+    if (!file)
+    {
+        ERR("Failed to open fd metadata sidecar %s.\n", path);
+        return false;
+    }
+    if (fread(metadata, 1, size, file) != size)
+    {
+        ERR("Failed to read fd metadata sidecar %s.\n", path);
+        fclose(file);
+        return false;
+    }
+    fclose(file);
+    INFO("Read fd metadata sidecar %s (%u bytes).\n", path, size);
+    return true;
+}
+
 static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_iface *iface,
         ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access,
         const WCHAR *name, HANDLE *handle)
@@ -6759,6 +6862,57 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
         {
             ID3D12Resource_Release(resource_iface);
             return DXGI_ERROR_INVALID_CALL;
+        }
+
+        /* VKD3D_FD_SHARING: export an OPAQUE_FD handle for the native renderer. */
+        if (vkd3d_fd_sharing_enabled() && device->vk_info.KHR_external_memory_fd
+                && vk_procs->vkGetMemoryFdKHR)
+        {
+            VkMemoryGetFdInfoKHR fd_info;
+            int fd = -1;
+            VkResult fd_vr;
+
+            fd_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+            fd_info.pNext = NULL;
+            fd_info.memory = resource->mem.device_allocation.vk_memory;
+            fd_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+            fd_vr = VK_CALL(vkGetMemoryFdKHR(device->vk_device, &fd_info, &fd));
+            if (fd_vr == VK_SUCCESS)
+            {
+                if (resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+                    FIXME("Shared texture metadata structure only supports 2D textures.");
+                else
+                {
+                    memset(&metadata, 0, sizeof(metadata));
+                    metadata.Width = resource->desc.Width;
+                    metadata.Height = resource->desc.Height;
+                    metadata.MipLevels = resource->desc.MipLevels;
+                    metadata.ArraySize = resource->desc.DepthOrArraySize;
+                    metadata.Format = resource->desc.Format;
+                    metadata.SampleDesc = resource->desc.SampleDesc;
+                    metadata.Usage = D3D11_USAGE_DEFAULT;
+                    metadata.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    metadata.CPUAccessFlags = 0;
+                    metadata.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+
+                    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+                        metadata.BindFlags |= D3D11_BIND_RENDER_TARGET;
+                    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                        metadata.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
+                    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                        metadata.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+
+                    vkd3d_fd_write_sidecar(name, &metadata, sizeof(metadata));
+                }
+
+                *handle = vkd3d_fd_make_handle(fd);
+                INFO("Exported shared texture as OPAQUE_FD fd %d (handle %p).\n",
+                        fd, (void *)*handle);
+                ID3D12Resource_Release(resource_iface);
+                return S_OK;
+            }
+            WARN("vkGetMemoryFdKHR failed, vr %d; falling back to Win32 handle.\n", fd_vr);
         }
 
         if (D3DKMTShareObjects(1, &resource->kmt_local, &attr, access, handle) == STATUS_SUCCESS)
@@ -6832,6 +6986,31 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
 
         fence = shared_impl_from_ID3D12Fence(fence_iface);
 
+        /* VKD3D_FD_SHARING: export a timeline semaphore as an OPAQUE_FD handle. */
+        if (vkd3d_fd_sharing_enabled() && device->vk_info.KHR_external_semaphore_fd
+                && vk_procs->vkGetSemaphoreFdKHR)
+        {
+            VkSemaphoreGetFdInfoKHR fd_info;
+            int fd = -1;
+            VkResult fd_vr;
+
+            fd_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+            fd_info.pNext = NULL;
+            fd_info.semaphore = fence->timeline_semaphore;
+            fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+
+            fd_vr = VK_CALL(vkGetSemaphoreFdKHR(device->vk_device, &fd_info, &fd));
+            if (fd_vr == VK_SUCCESS)
+            {
+                *handle = vkd3d_fd_make_handle(fd);
+                INFO("Exported shared fence as OPAQUE_FD fd %d (handle %p).\n",
+                        fd, (void *)*handle);
+                ID3D12Fence_Release(fence_iface);
+                return S_OK;
+            }
+            WARN("vkGetSemaphoreFdKHR failed, vr %d; falling back to Win32 handle.\n", fd_vr);
+        }
+
         if (D3DKMTShareObjects(1, &fence->kmt_local, &attr, access, handle) == STATUS_SUCCESS)
         {
             ID3D12Fence_Release(fence_iface);
@@ -6897,6 +7076,45 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
         heap_props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
         heap_props.CreationNodeMask = 0;
         heap_props.VisibleNodeMask = 0;
+
+        /* VKD3D_FD_SHARING: import an OPAQUE_FD handle from the native renderer. */
+        if (vkd3d_fd_sharing_enabled() && vkd3d_fd_from_handle(handle) >= 0
+                && device->vk_info.KHR_external_memory_fd)
+        {
+            const char *import_name = getenv("VKD3D_FD_IMPORT_NAME");
+
+            if (!vkd3d_fd_read_sidecar(import_name, &metadata, sizeof(metadata)))
+            {
+                *object = NULL;
+                return E_INVALIDARG;
+            }
+
+            memset(&desc, 0, sizeof(desc));
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            desc.Width = metadata.Width;
+            desc.Height = metadata.Height;
+            desc.DepthOrArraySize = metadata.ArraySize;
+            desc.MipLevels = metadata.MipLevels;
+            desc.Format = metadata.Format;
+            desc.SampleDesc = metadata.SampleDesc;
+
+            if (metadata.BindFlags & D3D11_BIND_RENDER_TARGET)
+                desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            if (metadata.BindFlags & D3D11_BIND_DEPTH_STENCIL)
+                desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            if (metadata.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
+                desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+            hr = d3d12_resource_create_committed(device, &desc, &heap_props,
+                    D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, handle, &resource);
+            if (FAILED(hr))
+            {
+                WARN("Failed to import fd-backed ID3D12Resource, hr %#x.\n", (int)hr);
+                *object = NULL;
+                return hr;
+            }
+            return return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
+        }
 
         if (SUCCEEDED(hr = d3d12_device_open_resource_descriptor(device, handle, &desc)))
         {
@@ -6999,6 +7217,31 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
             WARN("Failed to create object for imported ID3D12Fence, hr %#x.\n", (int)hr);
             *object = NULL;
             return hr;
+        }
+
+        /* VKD3D_FD_SHARING: import a timeline semaphore fd. */
+        if (vkd3d_fd_sharing_enabled() && vkd3d_fd_from_handle(handle) >= 0
+                && device->vk_info.KHR_external_semaphore_fd
+                && vk_procs->vkImportSemaphoreFdKHR)
+        {
+            VkImportSemaphoreFdInfoKHR fd_info;
+
+            fd_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
+            fd_info.pNext = NULL;
+            fd_info.semaphore = fence->timeline_semaphore;
+            fd_info.flags = 0;
+            fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            fd_info.fd = vkd3d_fd_from_handle(handle);
+
+            vr = VK_CALL(vkImportSemaphoreFdKHR(device->vk_device, &fd_info));
+            if (vr != VK_SUCCESS)
+            {
+                WARN("Failed to import fd-backed ID3D12Fence, vr %d.\n", vr);
+                ID3D12Fence1_Release(&fence->ID3D12Fence_iface);
+                *object = NULL;
+                return E_FAIL;
+            }
+            return return_interface(&fence->ID3D12Fence_iface, &IID_ID3D12Fence, riid, object);
         }
 
         import_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
