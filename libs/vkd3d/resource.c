@@ -771,13 +771,15 @@ static HRESULT vkd3d_get_image_create_info(struct d3d12_device *device,
 
     if (resource && (resource->heap_flags & D3D12_HEAP_FLAG_SHARED))
     {
+        bool fd_layout = vkd3d_fd_sharing_enabled() && device->vk_info.KHR_external_memory_fd;
+
         external_info->sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
         /* The fd bridge exports and imports OPAQUE_FD. Advertising OPAQUE_WIN32 here makes RADV choose an
          * incompatible external-image layout even when format, usage and tiling otherwise match. */
-        external_info->handleTypes = vkd3d_fd_sharing_enabled()
+        external_info->handleTypes = fd_layout
                 ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
                 : VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-        if (vkd3d_fd_sharing_enabled())
+        if (fd_layout)
             INFO("VKD3D_XEFG_IMAGE_FD_LAYOUT\n");
         vk_prepend_struct(image_info, external_info);
     }
@@ -4418,7 +4420,17 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
         return hr;
 
     if (shared_handle && vkd3d_fd_sharing_enabled() && vkd3d_fd_from_handle(shared_handle) >= 0)
+    {
+        if (!device->vk_info.KHR_external_memory_fd)
+        {
+            /* Fail closed: without the extension the fd cannot be imported, and the Win32 import path below
+             * would try to treat the encoded fd as a Win32 handle. */
+            ERR("Cannot import an OPAQUE_FD shared resource without VK_KHR_external_memory_fd.\n");
+            hr = E_INVALIDARG;
+            goto fail;
+        }
         object->flags |= VKD3D_RESOURCE_FD_IMPORT;
+    }
 
     if (d3d12_resource_is_texture(object))
     {
@@ -4431,17 +4443,14 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
         VkMemoryRequirements2 memory_requirements;
         VkBindImageMemoryInfo bind_info;
         VkResult vr;
-        int64_t r0, r1, r2, r3, r4; /* VKD3D_FD_SHARING timing */
 
 #ifdef _WIN32
         VkImportMemoryWin32HandleInfoKHR import_info;
 #endif
         VkImportMemoryFdInfoKHR import_fd_info; /* VKD3D_FD_SHARING */
 
-        r0 = vkd3d_fd_now_ns();
         if (FAILED(hr = d3d12_resource_create_vk_resource(object, num_castable_formats, castable_formats, device)))
             goto fail;
-        r1 = vkd3d_fd_now_ns();
 
         image_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
         image_info.pNext = NULL;
@@ -4568,13 +4577,8 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
                     device->device_info.properties2.properties.limits.bufferImageGranularity);
         }
 
-        r2 = vkd3d_fd_now_ns();
         if (FAILED(hr = vkd3d_allocate_memory(device, &device->memory_allocator, &allocate_info, allocation)))
             goto fail;
-        r3 = vkd3d_fd_now_ns();
-        INFO("VKD3D_FD_TIMING resource vk_image_us=%lld prep_us=%lld alloc_us=%lld\n",
-                (long long)((r1 - r0) / 1000), (long long)((r2 - r1) / 1000),
-                (long long)((r3 - r2) / 1000));
 
         if ((heap_flags & D3D12_HEAP_FLAG_SHARED) && export_info.handleTypes == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
             d3d12_resource_open_export_kmt(object, device, allocation);
@@ -4591,9 +4595,6 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
             hr = hresult_from_vk_result(vr);
             goto fail;
         }
-        r4 = vkd3d_fd_now_ns();
-        INFO("VKD3D_FD_TIMING resource bind_us=%lld post_bind_us=%lld\n",
-                (long long)((r4 - r3) / 1000), (long long)((vkd3d_fd_now_ns() - r4) / 1000));
 
         if (vkd3d_resource_can_be_vrs(device, heap_properties, desc))
         {
@@ -4626,6 +4627,16 @@ HRESULT d3d12_resource_create_committed(struct d3d12_device *device, const D3D12
     else
     {
         struct vkd3d_allocate_heap_memory_info allocate_info;
+
+        /* (XeFG buffer transport) buffers are export-only. The fd import below only exists for images
+         * (VkImportMemoryFdInfoKHR is attached to the image allocation), so silently allocating fresh
+         * unshared memory here would hand the caller a resource that does not alias the imported dma_buf. */
+        if (object->flags & VKD3D_RESOURCE_FD_IMPORT)
+        {
+            ERR("Cannot import an OPAQUE_FD shared buffer; only 2D textures can be imported.\n");
+            hr = E_INVALIDARG;
+            goto fail;
+        }
 
         memset(&allocate_info, 0, sizeof(allocate_info));
         allocate_info.heap_desc.Properties = *heap_properties;

@@ -1,0 +1,21 @@
+[2026-11-26 17:57:44.290] [MANGOHUD] [info] [blacklist.cpp:86] process 'explorer.exe' is blacklisted in MangoHud
+[2026-11-26 17:57:44.627] [MANGOHUD] [info] [cpu.cpp:636] hwmon: using input: /sys/class/hwmon/hwmon5/temp1_input
+Loaded vulkan-1.dll at 00006F36E5D70000
+eiep=00006F36E5BC4880
+instance ext count = 15 (vr=0)
+instance ext enumerated = 15 (vr=0)
+EXT PRESENT: VK_KHR_surface (rev 25)
+EXT PRESENT: VK_KHR_win32_surface (rev 6)
+EXT MISSING: VK_KHR_external_memory_fd
+vkCreateInstance vr=0 inst=00000073E2003400
+edep=00006F36E5BC42D0
+vkEnumeratePhysicalDevices vr=0 n=1
+device ext count = 239 (vr=0)
+device ext enumerated = 239 (vr=0)
+EXT MISSING: VK_KHR_external_memory_fd
+EXT MISSING: VK_KHR_external_semaphore_fd
+EXT PRESENT: VK_KHR_external_memory_win32 (rev 1)
+EXT PRESENT: VK_KHR_external_semaphore_win32 (rev 1)
+EXT PRESENT: VK_KHR_timeline_semaphore (rev 2)
+vkCreateDevice(with fd exts) vr=-7 dev=0000000000000000
+PROBE DONE

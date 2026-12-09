@@ -2349,6 +2349,7 @@ HRESULT vkd3d_allocate_heap_memory(struct d3d12_device *device, struct vkd3d_mem
 {
     struct vkd3d_allocate_heap_memory_info heap_info;
     struct vkd3d_allocate_memory_info alloc_info;
+    VkExportMemoryAllocateInfo fd_export_info;
     HRESULT hr;
 
     memset(&alloc_info, 0, sizeof(alloc_info));
@@ -2399,8 +2400,11 @@ HRESULT vkd3d_allocate_heap_memory(struct d3d12_device *device, struct vkd3d_mem
     }
     /* (XeFG buffer transport) shared buffers must export their VkDeviceMemory as OPAQUE_FD. The fd covers the
      * WHOLE allocation, so the allocation has to be dedicated to the buffer: never suballocate it, and never let
-     * another resource (in particular a tiled image) share its memory. */
-    VkExportMemoryAllocateInfo fd_export_info;
+     * another resource (in particular a tiled image) share its memory.  The pNext chain alone already forces the
+     * non-suballocated path (vkd3d_memory_info_allow_suballocate()); VKD3D_ALLOCATION_FLAG_FD_BUFFER adds the
+     * VkMemoryDedicatedAllocateInfo in vkd3d_memory_allocation_init() so the dma_buf is exactly this buffer.
+     * VKD3D_ALLOCATION_FLAG_DEDICATED is deliberately NOT set: it would skip the heap-flag memory type filtering
+     * and let a SHARED heap pick a memory type its heap flags do not allow. */
     if ((info->heap_desc.Flags & D3D12_HEAP_FLAG_SHARED) && vkd3d_fd_sharing_enabled() &&
             device->vk_info.KHR_external_memory_fd)
     {
@@ -2408,11 +2412,10 @@ HRESULT vkd3d_allocate_heap_memory(struct d3d12_device *device, struct vkd3d_mem
         fd_export_info.pNext = NULL;
         fd_export_info.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
         alloc_info.pNext = &fd_export_info;
-        alloc_info.flags |= VKD3D_ALLOCATION_FLAG_FD_BUFFER | VKD3D_ALLOCATION_FLAG_DEDICATED;
+        alloc_info.flags |= VKD3D_ALLOCATION_FLAG_FD_BUFFER;
     }
 
     hr = vkd3d_allocate_memory(device, allocator, &alloc_info, allocation);
-    alloc_info.pNext = NULL;
 
     if (SUCCEEDED(hr) && VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS) && !allocation->chunk)
     {

@@ -7257,13 +7257,12 @@ HANDLE vkd3d_open_kmt_handle(HANDLE kmt_handle);
 bool vkd3d_fd_sharing_enabled(void);
 HANDLE vkd3d_fd_make_handle(int fd);
 int vkd3d_fd_from_handle(HANDLE handle);
-int64_t vkd3d_fd_now_ns(void);
 
 /* VKD3D_FD_SHARING: in-memory metadata record.  The XeFG bridge writes one
  * record into the reserved area of its SHM header (env XEMFG_FD_META_SHM,
- * optional XEMFG_FD_META_OFFSET); st_dev/st_ino identify the dma_buf and are
- * written by the exporter, which owns a real host fd.  A zero identity makes
- * vkd3d try CRT fstat() (works for native callers, not for raw Wine fds). */
+ * optional XEMFG_FD_META_OFFSET); that record is the contract.  st_dev/st_ino
+ * identify the dma_buf and are written by the exporter, which owns a real host
+ * fd; without them the dma_buf-keyed import cache stays disabled. */
 struct vkd3d_fd_meta_record
 {
     uint64_t generation;
@@ -7271,8 +7270,6 @@ struct vkd3d_fd_meta_record
     uint64_t st_ino;
     struct DxvkSharedTextureMetadata metadata;
 };
-bool vkd3d_fd_get_metadata(const char *name, int fd, struct vkd3d_fd_meta_record *record);
-bool vkd3d_fd_resource_cache_enabled(void);
 
 #define VKD3D_VENDOR_ID_NVIDIA 0x10DE
 #define VKD3D_VENDOR_ID_AMD 0x1002

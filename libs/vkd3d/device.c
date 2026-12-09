@@ -29,10 +29,9 @@
 #include "vkd3d_renderdoc.h"
 #endif
 
-/* VKD3D_FD_SHARING: minimal sidecar metadata channel. */
+/* VKD3D_FD_SHARING: minimal POSIX-fd bridge (SHM metadata record + sidecar fallback). */
 #include <stdio.h>
 #include <stdlib.h>
-#include <time.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -6725,18 +6724,25 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateReservedResource(d3d12_devic
 }
 
 /* VKD3D_FD_SHARING bridge helpers.  See the declarations in vkd3d_private.h. */
-int64_t vkd3d_fd_now_ns(void)
-{
-    struct timespec ts;
 
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-}
+/* Process-wide switch, read from every resource / image / buffer creation path.  The environment is not
+ * supposed to change after startup (unlike VKD3D_FD_IMPORT_NAME and XEMFG_FD_META_OFFSET, which the host
+ * sets immediately before a call), so cache the getenv() result. */
+static int vkd3d_fd_sharing_state = -1;
 
 bool vkd3d_fd_sharing_enabled(void)
 {
-    const char *value = getenv("VKD3D_FD_SHARING");
-    return value && strcmp(value, "0") != 0;
+    int state = vkd3d_fd_sharing_state;
+
+    if (state < 0)
+    {
+        const char *value = getenv("VKD3D_FD_SHARING");
+
+        state = value && strcmp(value, "0") ? 1 : 0;
+        vkd3d_fd_sharing_state = state;
+    }
+
+    return state != 0;
 }
 
 HANDLE vkd3d_fd_make_handle(int fd)
@@ -6775,9 +6781,9 @@ static const char *vkd3d_fd_import_name(char *buffer, size_t size)
     return NULL;
 }
 
-/* Sidecar metadata: <XEMFG_FD_META_DIR>/<name>.meta, written by the exporter and read by the importer. The default
- * directory is /tmp/vkd3d-fd for phase-1 compatibility; phase 2 sets XEMFG_FD_META_DIR to a private-prefix path
- * that both the native renderer and the patched Wine host inherit. */
+/* The XeFG host publishes one metadata record per generation in the SHM area named by XEMFG_FD_META_SHM;
+ * that record is the contract.  A read-only <XEMFG_FD_META_DIR>/<name>.meta sidecar is kept as a
+ * backward-compatible fallback for phase-1 callers that do not map the SHM yet. */
 static void vkd3d_fd_meta_dir(char *buffer, size_t size)
 {
     const char *dir = getenv("XEMFG_FD_META_DIR");
@@ -6789,92 +6795,10 @@ static void vkd3d_fd_meta_dir(char *buffer, size_t size)
     while (len > 1 && buffer[len - 1] == '/') buffer[--len] = '\0';
 }
 
-static void vkd3d_fd_sidecar_path(const WCHAR *name, char *buffer, size_t size)
-{
-    size_t i = 0;
-    char dir[MAX_PATH];
-
-    vkd3d_fd_meta_dir(dir, sizeof(dir));
-    snprintf(buffer, size, "%s/", dir);
-    if (name)
-    {
-        char *path = strchr(buffer, '\0');
-        size_t remaining = size - (path - buffer);
-
-        while (*name && i + 1 < remaining)
-        {
-            *path++ = (char)(*name & 0x7f);
-            name++;
-            i++;
-        }
-        *path = '\0';
-        strcat(buffer, ".meta");
-    }
-    else
-        strcat(buffer, "default.meta");
-}
-
-static bool vkd3d_fd_write_sidecar(const WCHAR *name, const void *metadata, uint32_t size)
-{
-    char path[MAX_PATH];
-    FILE *file;
-
-    vkd3d_fd_sidecar_path(name, path, sizeof(path));
-    file = fopen(path, "wb");
-    if (!file)
-    {
-        ERR("Failed to open fd metadata sidecar %s.\n", path);
-        return false;
-    }
-    if (fwrite(metadata, 1, size, file) != size)
-    {
-        ERR("Failed to write fd metadata sidecar %s.\n", path);
-        fclose(file);
-        return false;
-    }
-    fclose(file);
-    INFO("Wrote fd metadata sidecar %s (%u bytes).\n", path, size);
-    return true;
-}
-
-/* The consumer reads the exporter's sidecar; for phase 1 the import name is
- * conveyed through VKD3D_FD_IMPORT_NAME (defaults to "import"). */
-static bool vkd3d_fd_read_sidecar(const char *name, void *metadata, uint32_t size)
-{
-    char path[MAX_PATH];
-    FILE *file;
-
-    if (!name)
-        name = "import";
-    {
-        char dir[MAX_PATH];
-        vkd3d_fd_meta_dir(dir, sizeof(dir));
-        snprintf(path, sizeof(path), "%s/%s.meta", dir, name);
-    }
-    file = fopen(path, "rb");
-    if (!file)
-    {
-        ERR("Failed to open fd metadata sidecar %s.\n", path);
-        return false;
-    }
-    if (fread(metadata, 1, size, file) != size)
-    {
-        ERR("Failed to read fd metadata sidecar %s.\n", path);
-        fclose(file);
-        return false;
-    }
-    fclose(file);
-    INFO("Read fd metadata sidecar %s (%u bytes).\n", path, size);
-    return true;
-}
-
 /* ---- in-memory metadata channel -----------------------------------------
- * The old code did fopen()+fread() of a 48-byte sidecar on *every* import.
- * The XeFG bridge owns the SHM header and can publish one record per
- * generation in its reserved area; we map it once and only copy the record
- * when the generation changes.  When no SHM is configured we still avoid
- * repeated disk I/O by caching the sidecar contents keyed by import name and
- * re-reading only when its mtime/size changes.
+ * A 48-byte sidecar fopen()+fread() on *every* import costs ~100 us under Wine (each CRT path translation is a
+ * wineserver round trip).  The XeFG bridge owns the SHM header and publishes one record per generation in its
+ * reserved area; we map it once and only copy the record when the generation changes.
  */
 struct vkd3d_fd_meta_entry
 {
@@ -6886,7 +6810,6 @@ struct vkd3d_fd_meta_entry
     const char *shm_view;
     DWORD shm_offset;
     bool shm_ready;
-    bool identity_tried;
     struct vkd3d_fd_meta_entry *next;
 };
 
@@ -6927,7 +6850,7 @@ static bool vkd3d_fd_meta_open_shm(struct vkd3d_fd_meta_entry *entry, const char
 {
     char path[MAX_PATH];
     DWORD size;
-    const char *offset_env;
+    bool offset_found = false;
     char *end;
 
     vkd3d_fd_win_path(shm, path, sizeof(path));
@@ -6940,17 +6863,27 @@ static bool vkd3d_fd_meta_open_shm(struct vkd3d_fd_meta_entry *entry, const char
     }
     size = GetFileSize(entry->shm_file, NULL);
     /* The XeFG host sets XEMFG_FD_META_OFFSET with SetEnvironmentVariableA() immediately before OpenSharedHandle().
-     * That updates the Win32 environment, not the native CRT environ getenv() reads: a native-only lookup sees no
-     * offset and every import reads record 0 (the colour texture). Read the Win32 value first, as for the import name. */
+     * That updates the Win32 environment, not the native CRT environ getenv() reads: a CRT-only lookup sees no
+     * offset and every import reads record 0 (the colour texture). Read the Win32 value first, in a buffer that
+     * outlives the parsing below. */
+    entry->shm_offset = 0;
     {
-        char win_offset[32];
-#ifdef _WIN32
-        DWORD length = GetEnvironmentVariableA("XEMFG_FD_META_OFFSET", win_offset, sizeof(win_offset));
-        if (length && length < sizeof(win_offset)) offset_env = win_offset;
-#endif
-        if (!offset_env) offset_env = getenv("XEMFG_FD_META_OFFSET");
+        char offset_buffer[32];
+        DWORD length = GetEnvironmentVariableA("XEMFG_FD_META_OFFSET", offset_buffer, sizeof(offset_buffer));
+
+        if (length && length < sizeof(offset_buffer))
+        {
+            entry->shm_offset = (DWORD)strtoul(offset_buffer, &end, 0);
+            offset_found = true;
+        }
     }
-    entry->shm_offset = offset_env ? (DWORD)strtoul(offset_env, &end, 0) : 0;
+    if (!offset_found)
+    {
+        const char *offset_env = getenv("XEMFG_FD_META_OFFSET");
+
+        if (offset_env)
+            entry->shm_offset = (DWORD)strtoul(offset_env, &end, 0);
+    }
     if (entry->shm_offset > size || size - entry->shm_offset < sizeof(struct vkd3d_fd_meta_record))
     {
         WARN("SHM metadata file %s too small (%u bytes, offset %u).\n",
@@ -6980,7 +6913,7 @@ static bool vkd3d_fd_meta_open_shm(struct vkd3d_fd_meta_entry *entry, const char
     return true;
 }
 
-bool vkd3d_fd_get_metadata(const char *name, int fd, struct vkd3d_fd_meta_record *record)
+static bool vkd3d_fd_get_metadata(const char *name, struct vkd3d_fd_meta_record *record)
 {
     struct vkd3d_fd_meta_entry *entry;
     const char *shm;
@@ -7025,45 +6958,39 @@ bool vkd3d_fd_get_metadata(const char *name, int fd, struct vkd3d_fd_meta_record
             vkd3d_fd_meta_dir(dir, sizeof(dir));
             snprintf(path, sizeof(path), "%s/%s.meta", dir, name ? name : "import");
         }
-        if (_stat(path, &st) == 0 && entry->sidecar_valid
-                && st.st_mtime == entry->sidecar_stat.st_mtime
-                && st.st_size == entry->sidecar_stat.st_size)
+        if (_stat(path, &st) == 0)
         {
-            *record = entry->record;
-            ret = true;
-            INFO("VKD3D_FD_META sidecar cache hit.\n");
-        }
-        else if ((file = fopen(path, "rb")))
-        {
-            memset(record, 0, sizeof(*record));
-            if (fread(&record->metadata, 1, sizeof(record->metadata), file) == sizeof(record->metadata))
+            if (entry->sidecar_valid
+                    && st.st_mtime == entry->sidecar_stat.st_mtime
+                    && st.st_size == entry->sidecar_stat.st_size)
             {
-                entry->record = *record;
-                entry->sidecar_stat = st;
-                entry->sidecar_valid = true;
+                *record = entry->record;
                 ret = true;
-                INFO("VKD3D_FD_META sidecar disk read.\n");
+                INFO("VKD3D_FD_META sidecar cache hit.\n");
             }
-            fclose(file);
+            else if ((file = fopen(path, "rb")))
+            {
+                memset(record, 0, sizeof(*record));
+                if (fread(&record->metadata, 1, sizeof(record->metadata), file) == sizeof(record->metadata))
+                {
+                    entry->record = *record;
+                    entry->sidecar_stat = st;
+                    entry->sidecar_valid = true;
+                    ret = true;
+                    INFO("VKD3D_FD_META sidecar disk read.\n");
+                }
+                fclose(file);
+            }
         }
-    }
-
-    /* The bridge publishes the dma_buf identity; a native caller may only
-     * have a CRT fd, in which case fstat() works too.  On Wine, raw SCM_RIGHTS
-     * fds are invisible to msvcrt and this simply fails. */
-    if (ret && !record->st_dev && !record->st_ino && fd >= 0 && !entry->identity_tried)
-    {
-        struct _stat fst;
-
-        entry->identity_tried = true; /* raw SCM_RIGHTS fds are invisible to msvcrt */
-        if (_fstat(fd, &fst) == 0)
+        else
         {
-            record->st_dev = fst.st_dev;
-            record->st_ino = fst.st_ino;
-            entry->record.st_dev = fst.st_dev;
-            entry->record.st_ino = fst.st_ino;
+            /* No stat, no cache: a sidecar whose mtime we cannot check must not be trusted later. */
+            entry->sidecar_valid = false;
         }
     }
+
+    /* The bridge publishes the dma_buf identity in the record; a sidecar-only caller has no identity and
+     * therefore no cache (the identity is what makes the export stable across imports). */
     pthread_mutex_unlock(&vkd3d_fd_meta_lock);
     if (!ret)
         ERR("Failed to get fd metadata for %s.\n", name ? name : "import");
@@ -7074,10 +7001,20 @@ bool vkd3d_fd_get_metadata(const char *name, int fd, struct vkd3d_fd_meta_record
  * OpenSharedHandle is called three times per generated frame with the same
  * dma_buf.  Recreating a VkImage/VkDeviceMemory each time is unnecessary:
  * key the cache on the stable dma_buf identity (dev/ino published by the
- * bridge, or CRT fstat for native callers) plus the texture dimensions.
+ * bridge) plus the texture dimensions.
+ *
+ * Each entry owns a reference to its resource: the cached VkImage/VkDeviceMemory
+ * keeps the dma_buf imported (and its dev/ino from being recycled) and makes a
+ * cache lookup safe even after the application released its own reference.  The
+ * cache is bounded so a long session with fresh dma_bufs cannot grow it without
+ * limit; entries are dropped oldest-first and their reference released outside
+ * the lock (releasing the last reference destroys the resource).
  */
+#define VKD3D_FD_RESOURCE_CACHE_MAX 16
+
 struct vkd3d_fd_resource_entry
 {
+    struct d3d12_device *device;
     uint64_t st_dev, st_ino;
     UINT width, height, mip_levels, array_size;
     DXGI_FORMAT format;
@@ -7088,15 +7025,24 @@ struct vkd3d_fd_resource_entry
 
 static pthread_mutex_t vkd3d_fd_resource_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct vkd3d_fd_resource_entry *vkd3d_fd_resource_entries;
+static unsigned int vkd3d_fd_resource_entry_count;
 
-bool vkd3d_fd_resource_cache_enabled(void)
+static bool vkd3d_fd_resource_cache_enabled(void)
 {
-    const char *value = getenv("VKD3D_FD_CACHE");
-    return !value || strcmp(value, "0") != 0;
+    static int cached = -1;
+
+    if (cached < 0)
+    {
+        const char *value = getenv("VKD3D_FD_CACHE");
+
+        cached = !value || strcmp(value, "0") ? 1 : 0;
+    }
+
+    return cached != 0;
 }
 
-static struct d3d12_resource *vkd3d_fd_resource_cache_get(const struct vkd3d_fd_meta_record *record,
-        const D3D12_RESOURCE_DESC1 *desc)
+static struct d3d12_resource *vkd3d_fd_resource_cache_get(struct d3d12_device *device,
+        const struct vkd3d_fd_meta_record *record, const D3D12_RESOURCE_DESC1 *desc)
 {
     struct vkd3d_fd_resource_entry *entry;
     struct d3d12_resource *resource = NULL;
@@ -7106,7 +7052,8 @@ static struct d3d12_resource *vkd3d_fd_resource_cache_get(const struct vkd3d_fd_
     pthread_mutex_lock(&vkd3d_fd_resource_lock);
     for (entry = vkd3d_fd_resource_entries; entry; entry = entry->next)
     {
-        if (entry->st_dev == record->st_dev && entry->st_ino == record->st_ino
+        if (entry->device == device
+                && entry->st_dev == record->st_dev && entry->st_ino == record->st_ino
                 && entry->width == desc->Width && entry->height == desc->Height
                 && entry->mip_levels == desc->MipLevels && entry->array_size == desc->DepthOrArraySize
                 && entry->format == desc->Format
@@ -7122,15 +7069,17 @@ static struct d3d12_resource *vkd3d_fd_resource_cache_get(const struct vkd3d_fd_
     return resource;
 }
 
-static void vkd3d_fd_resource_cache_put(const struct vkd3d_fd_meta_record *record,
+static void vkd3d_fd_resource_cache_put(struct d3d12_device *device,
+        const struct vkd3d_fd_meta_record *record,
         const D3D12_RESOURCE_DESC1 *desc, struct d3d12_resource *resource)
 {
-    struct vkd3d_fd_resource_entry *entry;
+    struct vkd3d_fd_resource_entry *entry, *prev, *evicted = NULL;
 
     if (!vkd3d_fd_resource_cache_enabled() || !record->st_dev || !record->st_ino)
         return;
     if (!(entry = malloc(sizeof(*entry))))
         return;
+    entry->device = device;
     entry->st_dev = record->st_dev;
     entry->st_ino = record->st_ino;
     entry->width = desc->Width;
@@ -7140,10 +7089,34 @@ static void vkd3d_fd_resource_cache_put(const struct vkd3d_fd_meta_record *recor
     entry->format = desc->Format;
     entry->sample_desc = desc->SampleDesc;
     entry->resource = resource;
+    IUnknown_AddRef(&resource->ID3D12Resource_iface);
+
     pthread_mutex_lock(&vkd3d_fd_resource_lock);
     entry->next = vkd3d_fd_resource_entries;
     vkd3d_fd_resource_entries = entry;
+
+    if (++vkd3d_fd_resource_entry_count > VKD3D_FD_RESOURCE_CACHE_MAX)
+    {
+        /* Drop the oldest entry; its reference is released after the unlock so a potential destroy
+         * (vkDestroyImage + vkFreeMemory) cannot recurse into this lock. */
+        for (prev = NULL, entry = vkd3d_fd_resource_entries; entry->next;
+                prev = entry, entry = entry->next)
+            ;
+        if (prev)
+            prev->next = NULL;
+        else
+            vkd3d_fd_resource_entries = NULL;
+        evicted = entry;
+        vkd3d_fd_resource_entry_count--;
+    }
     pthread_mutex_unlock(&vkd3d_fd_resource_lock);
+
+    if (evicted)
+    {
+        IUnknown_Release(&evicted->resource->ID3D12Resource_iface);
+        vkd3d_free(evicted);
+    }
+
     INFO("VKD3D_FD_CACHE added dev=%llu ino=%llu %ux%u\n",
             (unsigned long long)record->st_dev, (unsigned long long)record->st_ino,
             (unsigned long long)desc->Width, (unsigned long long)desc->Height);
@@ -7197,13 +7170,22 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
             return DXGI_ERROR_INVALID_CALL;
         }
 
-        /* VKD3D_FD_SHARING: export an OPAQUE_FD handle for the native renderer. */
-        if (vkd3d_fd_sharing_enabled() && device->vk_info.KHR_external_memory_fd
-                && vk_procs->vkGetMemoryFdKHR)
+        /* VKD3D_FD_SHARING: export an OPAQUE_FD handle for the native renderer.  Fail closed: the XeFG host
+         * consumes the fd (the SHM record is the contract), so handing out a Win32/KMT handle instead would
+         * silently corrupt the generated frame. */
+        if (vkd3d_fd_sharing_enabled())
         {
             VkMemoryGetFdInfoKHR fd_info;
             int fd = -1;
             VkResult fd_vr;
+
+            if (!device->vk_info.KHR_external_memory_fd || !vk_procs->vkGetMemoryFdKHR)
+            {
+                ERR("VKD3D_FD_SHARING is set but VK_KHR_external_memory_fd is unavailable; refusing to "
+                        "export a Win32 handle.\n");
+                ID3D12Resource_Release(resource_iface);
+                return E_FAIL;
+            }
 
             fd_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
             fd_info.pNext = NULL;
@@ -7213,57 +7195,36 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
             /* (XeFG buffer transport) the importer binds the dma_buf at offset 0 and treats it as raw row-major
              * bytes. Never export a suballocated buffer (or one whose memory is shared with a tiled image): the
              * whole allocation would be handed out and the importer would read another resource's swizzled data.
-             * vkd3d_allocate_heap_memory() marks SHARED buffers as dedicated, so this is an invariant check; a
-             * failure is reported loudly instead of producing a silently corrupted generated frame. */
+             * vkd3d_allocate_heap_memory() keeps SHARED buffers out of suballocation, so this is an invariant
+             * check; a failure is reported loudly instead of producing a silently corrupted generated frame. */
             if (d3d12_resource_is_buffer(resource) && (resource->mem.offset || resource->mem.chunk))
             {
                 WARN("Refusing to export suballocated shared buffer (offset %llu, chunk %p) as OPAQUE_FD.\n",
                         (unsigned long long)resource->mem.offset, (void *)resource->mem.chunk);
-                fd_vr = VK_ERROR_INITIALIZATION_FAILED;
-            }
-            else
-            {
-                fd_vr = VK_CALL(vkGetMemoryFdKHR(device->vk_device, &fd_info, &fd));
-            }
-            if (fd_vr == VK_SUCCESS)
-            {
-                if (d3d12_resource_is_buffer(resource))
-                    INFO("VKD3D_XEFG_BUFFER_FD_DEDICATED: exported shared buffer as a raw linear OPAQUE_FD "
-                            "(offset %llu, %llu bytes).\n", (unsigned long long)resource->mem.offset,
-                            (unsigned long long)resource->mem.device_allocation.size);
-                else if (resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-                    FIXME("Shared texture metadata structure only supports 2D textures.");
-                else
-                {
-                    memset(&metadata, 0, sizeof(metadata));
-                    metadata.Width = resource->desc.Width;
-                    metadata.Height = resource->desc.Height;
-                    metadata.MipLevels = resource->desc.MipLevels;
-                    metadata.ArraySize = resource->desc.DepthOrArraySize;
-                    metadata.Format = resource->desc.Format;
-                    metadata.SampleDesc = resource->desc.SampleDesc;
-                    metadata.Usage = D3D11_USAGE_DEFAULT;
-                    metadata.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-                    metadata.CPUAccessFlags = 0;
-                    metadata.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-
-                    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-                        metadata.BindFlags |= D3D11_BIND_RENDER_TARGET;
-                    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
-                        metadata.BindFlags |= D3D11_BIND_DEPTH_STENCIL;
-                    if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                        metadata.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
-
-                    vkd3d_fd_write_sidecar(name, &metadata, sizeof(metadata));
-                }
-
-                *handle = vkd3d_fd_make_handle(fd);
-                INFO("Exported shared texture as OPAQUE_FD fd %d (handle %p).\n",
-                        fd, (void *)*handle);
                 ID3D12Resource_Release(resource_iface);
-                return S_OK;
+                return E_FAIL;
             }
-            WARN("vkGetMemoryFdKHR failed, vr %d; falling back to Win32 handle.\n", fd_vr);
+
+            fd_vr = VK_CALL(vkGetMemoryFdKHR(device->vk_device, &fd_info, &fd));
+            if (fd_vr != VK_SUCCESS)
+            {
+                WARN("vkGetMemoryFdKHR failed, vr %d.\n", fd_vr);
+                ID3D12Resource_Release(resource_iface);
+                return E_FAIL;
+            }
+
+            if (d3d12_resource_is_buffer(resource))
+                INFO("VKD3D_XEFG_BUFFER_FD_DEDICATED: exported shared buffer as a raw linear OPAQUE_FD "
+                        "(offset %llu, %llu bytes).\n", (unsigned long long)resource->mem.offset,
+                        (unsigned long long)resource->mem.device_allocation.size);
+            else if (resource->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+                FIXME("Shared OPAQUE_FD export only supports 2D textures.");
+
+            *handle = vkd3d_fd_make_handle(fd);
+            INFO("Exported shared texture as OPAQUE_FD fd %d (handle %p).\n",
+                    fd, (void *)*handle);
+            ID3D12Resource_Release(resource_iface);
+            return S_OK;
         }
 
         if (D3DKMTShareObjects(1, &resource->kmt_local, &attr, access, handle) == STATUS_SUCCESS)
@@ -7337,13 +7298,21 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
 
         fence = shared_impl_from_ID3D12Fence(fence_iface);
 
-        /* VKD3D_FD_SHARING: export a timeline semaphore as an OPAQUE_FD handle. */
-        if (vkd3d_fd_sharing_enabled() && device->vk_info.KHR_external_semaphore_fd
-                && vk_procs->vkGetSemaphoreFdKHR)
+        /* VKD3D_FD_SHARING: export a timeline semaphore as an OPAQUE_FD handle.  Fail closed, as for resources:
+         * the XeFG host never sees a Win32 semaphore handle. */
+        if (vkd3d_fd_sharing_enabled())
         {
             VkSemaphoreGetFdInfoKHR fd_info;
             int fd = -1;
             VkResult fd_vr;
+
+            if (!device->vk_info.KHR_external_semaphore_fd || !vk_procs->vkGetSemaphoreFdKHR)
+            {
+                ERR("VKD3D_FD_SHARING is set but VK_KHR_external_semaphore_fd is unavailable; refusing to "
+                        "export a Win32 handle.\n");
+                ID3D12Fence_Release(fence_iface);
+                return E_FAIL;
+            }
 
             fd_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
             fd_info.pNext = NULL;
@@ -7351,15 +7320,18 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateSharedHandle(d3d12_device_if
             fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
 
             fd_vr = VK_CALL(vkGetSemaphoreFdKHR(device->vk_device, &fd_info, &fd));
-            if (fd_vr == VK_SUCCESS)
+            if (fd_vr != VK_SUCCESS)
             {
-                *handle = vkd3d_fd_make_handle(fd);
-                INFO("Exported shared fence as OPAQUE_FD fd %d (handle %p).\n",
-                        fd, (void *)*handle);
+                WARN("vkGetSemaphoreFdKHR failed, vr %d.\n", fd_vr);
                 ID3D12Fence_Release(fence_iface);
-                return S_OK;
+                return E_FAIL;
             }
-            WARN("vkGetSemaphoreFdKHR failed, vr %d; falling back to Win32 handle.\n", fd_vr);
+
+            *handle = vkd3d_fd_make_handle(fd);
+            INFO("Exported shared fence as OPAQUE_FD fd %d (handle %p).\n",
+                    fd, (void *)*handle);
+            ID3D12Fence_Release(fence_iface);
+            return S_OK;
         }
 
         if (D3DKMTShareObjects(1, &fence->kmt_local, &attr, access, handle) == STATUS_SUCCESS)
@@ -7428,25 +7400,30 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
         heap_props.CreationNodeMask = 0;
         heap_props.VisibleNodeMask = 0;
 
-        /* VKD3D_FD_SHARING: import an OPAQUE_FD handle from the native renderer. */
-        if (vkd3d_fd_sharing_enabled() && vkd3d_fd_from_handle(handle) >= 0
-                && device->vk_info.KHR_external_memory_fd)
+        /* VKD3D_FD_SHARING: import an OPAQUE_FD handle from the native renderer.  Fail closed: a non-fd handle
+         * is not something the XeFG host can produce, so never fall through to the Win32/KMT metadata path. */
+        if (vkd3d_fd_sharing_enabled())
         {
             char import_name_buffer[MAX_PATH];
-            const char *import_name = vkd3d_fd_import_name(import_name_buffer,
-                    sizeof(import_name_buffer));
+            const char *import_name;
             struct vkd3d_fd_meta_record record;
             int fd = vkd3d_fd_from_handle(handle);
-            int64_t t0, t1, t2, t3;
 
-            t0 = vkd3d_fd_now_ns();
-            if (!vkd3d_fd_get_metadata(import_name, fd, &record))
+            if (fd < 0 || !device->vk_info.KHR_external_memory_fd)
+            {
+                WARN("VKD3D_FD_SHARING is set but handle %p is not an OPAQUE_FD handle (or VK_KHR_external_memory_fd "
+                        "is unavailable).\n", handle);
+                *object = NULL;
+                return E_INVALIDARG;
+            }
+
+            import_name = vkd3d_fd_import_name(import_name_buffer, sizeof(import_name_buffer));
+            if (!vkd3d_fd_get_metadata(import_name, &record))
             {
                 *object = NULL;
                 return E_INVALIDARG;
             }
             metadata = record.metadata;
-            t1 = vkd3d_fd_now_ns();
 
             memset(&desc, 0, sizeof(desc));
             desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -7463,31 +7440,19 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
             if (metadata.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
                 desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
 
-            t2 = vkd3d_fd_now_ns();
-            resource = vkd3d_fd_resource_cache_get(&record, &desc);
+            resource = vkd3d_fd_resource_cache_get(device, &record, &desc);
             if (resource)
-            {
-                t3 = vkd3d_fd_now_ns();
-                INFO("VKD3D_FD_TIMING opt cache_hit meta_us=%lld desc_us=%lld lookup_us=%lld total_us=%lld\n",
-                        (long long)((t1 - t0) / 1000), (long long)((t2 - t1) / 1000),
-                        (long long)((t3 - t2) / 1000), (long long)((t3 - t0) / 1000));
                 return return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
-            }
 
-            hr = d3d12_resource_create_committed(device, &desc, &heap_props,
-                    D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, handle, &resource);
-            t3 = vkd3d_fd_now_ns();
-            INFO("VKD3D_FD_TIMING opt cache_miss meta_us=%lld desc_us=%lld create_us=%lld total_us=%lld\n",
-                    (long long)((t1 - t0) / 1000), (long long)((t2 - t1) / 1000),
-                    (long long)((t3 - t2) / 1000), (long long)((t3 - t0) / 1000));
-            if (FAILED(hr))
+            if (FAILED(hr = d3d12_resource_create_committed(device, &desc, &heap_props,
+                    D3D12_HEAP_FLAG_SHARED, D3D12_RESOURCE_STATE_COMMON, NULL, 0, NULL, handle, &resource)))
             {
                 WARN("Failed to import fd-backed ID3D12Resource, hr %#x.\n", (int)hr);
                 *object = NULL;
                 return hr;
             }
-            vkd3d_fd_resource_cache_put(&record, &desc, resource);
-            IUnknown_AddRef(&resource->ID3D12Resource_iface);
+
+            vkd3d_fd_resource_cache_put(device, &record, &desc, resource);
             return return_interface(&resource->ID3D12Resource_iface, &IID_ID3D12Resource, riid, object);
         }
 
@@ -7594,19 +7559,27 @@ static HRESULT STDMETHODCALLTYPE d3d12_device_OpenSharedHandle(d3d12_device_ifac
             return hr;
         }
 
-        /* VKD3D_FD_SHARING: import a timeline semaphore fd. */
-        if (vkd3d_fd_sharing_enabled() && vkd3d_fd_from_handle(handle) >= 0
-                && device->vk_info.KHR_external_semaphore_fd
-                && vk_procs->vkImportSemaphoreFdKHR)
+        /* VKD3D_FD_SHARING: import a timeline semaphore fd.  Fail closed: a non-fd handle cannot come from the
+         * XeFG host, so it must not be handed to the Win32 import below. */
+        if (vkd3d_fd_sharing_enabled())
         {
             VkImportSemaphoreFdInfoKHR fd_info;
+            int fd = vkd3d_fd_from_handle(handle);
+
+            if (fd < 0 || !device->vk_info.KHR_external_semaphore_fd || !vk_procs->vkImportSemaphoreFdKHR)
+            {
+                WARN("VKD3D_FD_SHARING is set but handle %p is not an OPAQUE_FD semaphore handle.\n", handle);
+                ID3D12Fence1_Release(&fence->ID3D12Fence_iface);
+                *object = NULL;
+                return E_INVALIDARG;
+            }
 
             fd_info.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR;
             fd_info.pNext = NULL;
             fd_info.semaphore = fence->timeline_semaphore;
             fd_info.flags = 0;
             fd_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
-            fd_info.fd = vkd3d_fd_from_handle(handle);
+            fd_info.fd = fd;
 
             vr = VK_CALL(vkImportSemaphoreFdKHR(device->vk_device, &fd_info));
             if (vr != VK_SUCCESS)

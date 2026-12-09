@@ -270,7 +270,6 @@ VK_DEVICE_EXT_PFN(vkImportSemaphoreWin32HandleKHR)
 #ifdef VK_KHR_external_memory_fd
 /* VK_KHR_external_memory_fd */
 VK_DEVICE_EXT_PFN(vkGetMemoryFdKHR)
-VK_DEVICE_EXT_PFN(vkGetMemoryFdPropertiesKHR)
 /* Memory fd import is VkImportMemoryFdInfoKHR in the allocation pNext chain;
  * there is no vkImportMemoryFdKHR command. */
 #endif
